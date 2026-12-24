@@ -226,6 +226,13 @@ std::vector<std::pair<IdString, IdString>> XilinxPacker::split_lut6_2()
             log_error("LUT6_2 cell '%s' has a BEL constraint but drives both O5 and O6; splitting it in two "
                       "would leave that constraint ambiguous\n",
                       ci->name.c_str(ctx));
+        // With neither output used no half is made, and the BEL would go away with the cell unchecked.
+        const bool bel_constrained_with_no_output_used =
+                (ci->attrs.count(id_BEL) != 0) && o5 == nullptr && o6 == nullptr;
+        if (bel_constrained_with_no_output_used)
+            log_error("LUT6_2 cell '%s' has a BEL constraint but drives neither O5 nor O6; splitting it leaves no "
+                      "cell to place on that bel\n",
+                      ci->name.c_str(ctx));
 
         // One LUT<n_in> cell driving `out`, its INIT the 2^n_in-bit slice of
         // the LUT6_2 INIT starting at bit `lo`.
@@ -259,6 +266,13 @@ std::vector<std::pair<IdString, IdString>> XilinxPacker::split_lut6_2()
             const bool bel_constrained = (ci->attrs.count(id_BEL) != 0);
             if (bel_constrained)
                 half->attrs[id_BEL] = ci->attrs.at(id_BEL);
+            // The design's BEL now belongs to the half, which check_user_bels() checks.
+            auto user_bel = uarch->user_bels.find(ci->name);
+            const bool design_gave_the_bel = user_bel != uarch->user_bels.end();
+            if (design_gave_the_bel) {
+                const auto names = user_bel->second;
+                uarch->user_bels[half->name] = names;
+            }
         };
 
         if (o5 != nullptr)
@@ -290,6 +304,7 @@ std::vector<std::pair<IdString, IdString>> XilinxPacker::split_lut6_2()
         if (the_two_halves_can_share_a_site)
             pairs.emplace_back(ctx->id(ci->name.str(ctx) + "$LUT6"), ctx->id(ci->name.str(ctx) + "$LUT5"));
 
+        uarch->user_bels.erase(ci->name);
         packed_cells.insert(ci->name);
     }
 
@@ -403,7 +418,8 @@ bool XilinxPacker::can_add_ff_to_cluster(const CellInfo *lut, const CellInfo *ff
     auto process_cell = [&](const CellInfo *cell) {
         if (cell->constr_x != lut->constr_x || cell->constr_y != lut->constr_y)
             return;
-        if (cell->type == id_SLICE_LUTX && (bool_or_default(cell->attrs, id_X_LUT_AS_SRL) || bool_or_default(cell->attrs, id_X_LUT_AS_DRAM))) {
+        if (cell->type == id_SLICE_LUTX &&
+            (bool_or_default(cell->attrs, id_X_LUT_AS_SRL) || bool_or_default(cell->attrs, id_X_LUT_AS_DRAM))) {
             found_wclk = true;
             clk = cell->getPort(id_CLK);
             wclk_inv = bool_or_default(cell->params, id_IS_WCLK_INVERTED, false);
@@ -465,6 +481,11 @@ void XilinxPacker::pack_lutffs()
         if (ci->cluster != ClusterId() || !ci->constr_children.empty())
             continue;
         if (ci->type != id_SLICE_FFX)
+            continue;
+        // A flip-flop with a BEL attribute stays out of its driver's cluster: as a member it moved with
+        // the LUT or the CARRY4 wherever the placer put that, and its BEL was ignored.
+        const bool ff_has_a_bel_attribute = ci->attrs.count(id_BEL) != 0;
+        if (ff_has_a_bel_attribute)
             continue;
         NetInfo *d = ci->getPort(id_D);
         const bool d_is_undriven = (d == nullptr || d->driver.cell == nullptr);
@@ -687,6 +708,33 @@ void XilinxPacker::pack_srls()
     srl_rules[id_SRLC32E].port_xform[id_Q31] = id_MC31;
     srl_rules[id_SRLC32E].param_xform[id_IS_CLK_INVERTED] = id_IS_WCLK_INVERTED;
     srl_rules[id_SRLC32E].set_attrs.emplace_back(id_X_LUT_AS_SRL, "1");
+    // SRLC16E is the 16-deep cascade primitive. It is not a constid: interning
+    // the name on a design that has none would shift every later id. The
+    // netlist has already interned it when a cell of that type is present.
+    // Same mapping as SRL16E (D on DI2, Q on O6, A6 and A1 tied high, so the
+    // shift register sits in the upper half of the LUT) plus Q15 on MC31,
+    // which is the A6LUT output that leaves the slice through DOUTMUX.
+    bool seen_srlc16e = false;
+    IdString srlc16e_type;
+    for (auto &cell : ctx->cells) {
+        const bool is_srlc16e = cell.second->type.str(ctx) == "SRLC16E";
+        if (is_srlc16e) {
+            seen_srlc16e = true;
+            srlc16e_type = cell.second->type;
+        }
+    }
+    const bool any_srlc16e = seen_srlc16e;
+    if (any_srlc16e) {
+        XFormRule &rule = srl_rules[srlc16e_type];
+        rule.new_type = id_SLICE_LUTX;
+        rule.port_xform[id_CLK] = id_CLK;
+        rule.port_xform[id_CE] = id_WE;
+        rule.port_xform[id_D] = id_DI2;
+        rule.port_xform[id_Q] = id_O6;
+        rule.port_xform[ctx->id("Q15")] = id_MC31;
+        rule.param_xform[id_IS_CLK_INVERTED] = id_IS_WCLK_INVERTED;
+        rule.set_attrs.emplace_back(id_X_LUT_AS_SRL, "1");
+    }
     generic_xform(srl_rules, true);
     // Fixup SRL inputs
     for (auto &cell : ctx->cells) {
@@ -694,7 +742,8 @@ void XilinxPacker::pack_srls()
         if (ci->type != id_SLICE_LUTX)
             continue;
         std::string orig_type = str_or_default(ci->attrs, id_X_ORIG_TYPE);
-        if (orig_type == "SRL16E") {
+        const bool is_srl16 = orig_type == "SRL16E" || orig_type == "SRLC16E";
+        if (is_srl16) {
             for (int i = 3; i >= 0; i--) {
                 ci->renamePort(ctx->id("A" + std::to_string(i)), ctx->id("A" + std::to_string(i + 2)));
             }
@@ -703,7 +752,9 @@ void XilinxPacker::pack_srls()
                 ci->ports[tp].type = PORT_IN;
                 ci->connectPort(tp, ctx->nets[ctx->id("$PACKER_VCC_NET")].get());
             }
-        } else if (orig_type == "SRLC32E") {
+        }
+        const bool is_srl32 = orig_type == "SRLC32E";
+        if (is_srl32) {
             for (int i = 4; i >= 0; i--) {
                 ci->renamePort(ctx->id("A" + std::to_string(i)), ctx->id("A" + std::to_string(i + 2)));
             }
@@ -714,22 +765,42 @@ void XilinxPacker::pack_srls()
             }
         }
     }
+    // Q15 leaves only from an A6LUT: that LUT's MC31 is the DOUTMUX input
+    // that drives the DMUX site port. A Q15 with no users stays a plain
+    // SRL16 and can sit in any SLICEM letter.
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        const bool is_packed_srlc16e =
+                ci->type == id_SLICE_LUTX && str_or_default(ci->attrs, id_X_ORIG_TYPE) == "SRLC16E";
+        if (is_packed_srlc16e) {
+            NetInfo *q15 = ci->getPort(id_MC31);
+            const bool q15_used = q15 != nullptr && !q15->users.empty();
+            if (q15_used) {
+                const bool already_locked = ci->cluster != ClusterId() || ci->constr_abs_z;
+                const bool free_to_lock = !already_locked;
+                if (free_to_lock) {
+                    ci->cluster = ci->name;
+                    ci->constr_abs_z = true;
+                    ci->constr_z = (0 << 4) | BEL_6LUT;
+                }
+            }
+        }
+    }
     constrain_srl_cascades();
 }
 
 // SRLC32E cascades (shift registers deeper than 32, chained through Q31).
-// The MC31 wire Q31 maps to only exists INSIDE a SLICEM: the cascade muxes
-// run top-down D->C->B->A (xDI1MUX <- (x+1)MC31) and no route from MC31 to
-// the general fabric exists.  Two consequences the packer must handle, or
-// the placer scatters the chain and the MC31 arc is physically unroutable:
+// MC31 of the B, C and D LUTs only feeds the downward DI1 cascade
+// (xDI1MUX <- (x+1)MC31). MC31 of the A LUT is the DOUTMUX input, so that
+// one output can leave the slice. Two consequences, or the placer scatters
+// the chain and the MC31 arc is physically unroutable:
 //
 //  - a cascade group of up to four SRLs must occupy D,C,B,A of ONE slice,
 //    exactly like a carry chain (cluster, head at D);
-//  - any Q31 link that cannot stay inside a slice (fifth and later chain
-//    elements, or a Q31 consumer that is not another SRL's D) must instead
-//    leave through the ordinary Q output with the read address tied to 31
-//    -- the same value, fabric-routable.  Only possible when Q is unused,
-//    but a used Q means the design also taps that segment live.
+//  - a Q31 link that cannot stay inside a slice leaves through DOUTMUX when
+//    Q is also used, which means the cell has to sit on the A LUT. When Q
+//    is unused the old rewrite stays: the link moves onto Q and the read
+//    address is tied to 31.
 //
 // (Port of nextpnr-xilinx pack.cc constrain_srl_cascades(); the fork's
 // constr_parent/constr_children grouping is re-expressed with the upstream
@@ -847,6 +918,7 @@ void XilinxPacker::constrain_srl_cascades()
     }
 
     int rewired = 0;
+    int fabric = 0;
     for (auto ci : offslice) {
         NetInfo *q31 = ci->getPort(id_MC31);
         if (q31 == nullptr)
@@ -856,9 +928,10 @@ void XilinxPacker::constrain_srl_cascades()
             continue;
         }
         NetInfo *q = ci->getPort(id_O6);
-        bool q_output_is_used = q != nullptr && !q->users.empty();
+        const bool q_output_is_used = q != nullptr && !q->users.empty();
         if (q_output_is_used) {
-            if (reads_bit31(ci)) {
+            const bool address_already_31 = reads_bit31(ci);
+            if (address_already_31) {
                 // Q already reads bit 31, so it carries the very value Q31
                 // does: fold the off-slice Q31 consumers into the Q net.
                 std::vector<PortRef> users;
@@ -872,11 +945,47 @@ void XilinxPacker::constrain_srl_cascades()
                 rewired++;
                 continue;
             }
-            log_error("SRL '%s': its Q31 cascade must go through the fabric (chain deeper than 128 bits, or a "
-                      "non-SRL consumer), which needs the Q output with the read address tied to 31 -- but Q is "
-                      "already in use with another address. Restructure the shift register (srl_style/shreg "
-                      "attributes) so this segment is not tapped.\n",
-                      ci->name.c_str(ctx));
+            // B/C/D MC31 cannot leave the slice. A cell already locked there,
+            // or already a member of another cluster, still cannot reach
+            // DOUTMUX without a placer change.
+            const bool locked_above_a = ci->constr_abs_z && ((ci->constr_z >> 4) != 0);
+            if (locked_above_a) {
+                log_error("SRL '%s': its Q31 cascade must go through the fabric, which only an A LUT can do, "
+                          "but the cell is already locked above the A LUT and Q is in use.\n",
+                          ci->name.c_str(ctx));
+            }
+            // A user BEL is applied by the placer, after this pass. B/C/D
+            // MC31 cannot leave the slice, so a BEL above the A LUT used to
+            // place, then fail while routing the MC31 arc. Say so here.
+            const bool user_named_a_bel = ci->attrs.count(id_BEL) != 0;
+            if (user_named_a_bel) {
+                const std::string bel_name = ci->attrs.at(id_BEL).as_string();
+                BelId wanted = ctx->getBelByNameStr(bel_name);
+                const bool bel_name_resolves = wanted != BelId();
+                if (bel_name_resolves) {
+                    const int letter = ctx->getBelLocation(wanted).z >> 4;
+                    const bool bel_is_above_a = letter != 0;
+                    if (bel_is_above_a)
+                        log_error("SRL '%s': its Q31 cascade must go through the fabric, which only an A LUT can "
+                                  "do, but BEL '%s' is above the A LUT and Q is in use.\n",
+                                  ci->name.c_str(ctx), bel_name.c_str());
+                }
+            }
+            const bool already_at_a = ci->constr_abs_z && ((ci->constr_z >> 4) == 0);
+            const bool needs_the_a_lut = !already_at_a;
+            if (needs_the_a_lut) {
+                const bool already_in_a_cluster = ci->cluster != ClusterId() || !ci->constr_children.empty();
+                if (already_in_a_cluster) {
+                    log_error("SRL '%s': its Q31 cascade must go through the fabric, which only an A LUT can do, "
+                              "but the cell is already in another cluster and Q is in use.\n",
+                              ci->name.c_str(ctx));
+                }
+                ci->cluster = ci->name;
+                ci->constr_abs_z = true;
+                ci->constr_z = (0 << 4) | BEL_6LUT;
+            }
+            fabric++;
+            continue;
         }
         ci->disconnectPort(id_MC31);
         if (q != nullptr)
@@ -896,10 +1005,14 @@ void XilinxPacker::constrain_srl_cascades()
         }
         rewired++;
     }
-    bool anything_changed = clusters || rewired;
-    if (anything_changed)
+    const bool report_cascades = clusters || rewired || fabric;
+    if (report_cascades) {
         log_info("Constrained %d SRL cascade group(s) into single slices, moved %d Q31 link(s) to Q[31]\n", clusters,
                  rewired);
+        const bool any_fabric_q31 = fabric != 0;
+        if (any_fabric_q31)
+            log_info("Locked %d SRL Q31 output(s) to the A LUT so they leave through DOUTMUX\n", fabric);
+    }
 }
 
 void XilinxPacker::pack_constants()
@@ -909,6 +1022,24 @@ void XilinxPacker::pack_constants()
         get_tied_pins(ctx, tied_pins);
     if (invertible_pins.empty())
         get_invertible_pins(ctx, invertible_pins);
+    // SRLC16E is not a constid. Naming it while the invertible list is
+    // built would intern the name on a design that has no such cell and
+    // shift every later id. The netlist has already interned the name
+    // when a cell of this type is present, so a clock tied to zero folds
+    // the same way as on SRL16E and SRLC32E. pack_srls renames
+    // IS_CLK_INVERTED to IS_WCLK_INVERTED.
+    bool seen_srlc16e = false;
+    IdString srlc16e_type;
+    for (auto &cell : ctx->cells) {
+        const bool is_srlc16e = cell.second->type.str(ctx) == "SRLC16E";
+        if (is_srlc16e) {
+            seen_srlc16e = true;
+            srlc16e_type = cell.second->type;
+        }
+    }
+    const bool any_srlc16e = seen_srlc16e;
+    if (any_srlc16e)
+        invertible_pins[srlc16e_type].insert(id_CLK);
     if (!ctx->cells.count(ctx->id("$PACKER_GND_DRV"))) {
         CellInfo *gnd_cell = ctx->createCell(ctx->id("$PACKER_GND_DRV"), id_PSEUDO_GND);
         gnd_cell->addOutput(id_Y);
@@ -1425,7 +1556,8 @@ void XilinxPacker::pack_inverters()
             if (!net || !net->driver.cell || net->driver.cell->type != id_INV)
                 continue;
             CellInfo *inv = net->driver.cell;
-            bool already_inverted = bool_or_default(ci->params, ctx->idf("IS_%s_INVERTED", port.first.c_str(ctx)), false);
+            bool already_inverted =
+                    bool_or_default(ci->params, ctx->idf("IS_%s_INVERTED", port.first.c_str(ctx)), false);
             ci->disconnectPort(port.first);
             ci->connectPort(port.first, inv->getPort(id_I));
             ci->params[ctx->idf("IS_%s_INVERTED", port.first.c_str(ctx))] = Property(already_inverted ? 0 : 1);
@@ -1437,6 +1569,76 @@ void XilinxPacker::pack_inverters()
                 dead_invs.push_back(inv->name);
         }
     }
+    // A slice flip-flop and an SRL take an inverter on the clock net the same
+    // way a LUT-RAM takes one on WCLK. Yosys leaves that INV in front of C
+    // for `.C(~clk)` and in front of CLK for `.CLK(~clk)`. The port is C on
+    // FDRE/FDSE/FDCE/FDPE and CLK on SRL16E/SRLC32E/SRLC16E. A port named C
+    // on a DSP or a carry is not a clock, so the cell type gates this.
+    // SRLC16E is not a constid: its name is taken from a cell that already
+    // carries it, and is not interned on a design that has none.
+    // An FD*_1 is already a falling edge, and pack_ffs forces IS_C_INVERTED
+    // on that type, so an inverter on its clock becomes the plain primitive
+    // with the combined polarity. pack_srls renames IS_CLK_INVERTED to
+    // IS_WCLK_INVERTED afterwards, so the parameter written here is
+    // IS_CLK_INVERTED.
+    int folded_clocks = 0;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        const bool ff_fdre = ci->type == id_FDRE || ci->type == id_FDRE_1;
+        const bool ff_fdse = ci->type == id_FDSE || ci->type == id_FDSE_1;
+        const bool ff_fdce = ci->type == id_FDCE || ci->type == id_FDCE_1;
+        const bool ff_fdpe = ci->type == id_FDPE || ci->type == id_FDPE_1;
+        const bool slice_ff = ff_fdre || ff_fdse || ff_fdce || ff_fdpe;
+        const bool srl_known = ci->type == id_SRL16E || ci->type == id_SRLC32E;
+        const bool srlc16e = !slice_ff && !srl_known && ci->type.str(ctx) == "SRLC16E";
+        const bool srl = srl_known || srlc16e;
+        const bool foldable_clock = slice_ff || srl;
+        if (!foldable_clock)
+            continue;
+        const IdString port = slice_ff ? id_C : id_CLK;
+        const IdString param = slice_ff ? id_IS_C_INVERTED : id_IS_CLK_INVERTED;
+        NetInfo *net = ci->getPort(port);
+        const bool driven_by_inv = net != nullptr && net->driver.cell != nullptr && net->driver.cell->type == id_INV;
+        if (!driven_by_inv)
+            continue;
+        CellInfo *inv = net->driver.cell;
+        NetInfo *src = inv->getPort(id_I);
+        const bool source_net_exists = src != nullptr;
+        if (!source_net_exists)
+            continue;
+        const bool falling_variant =
+                ci->type == id_FDRE_1 || ci->type == id_FDSE_1 || ci->type == id_FDCE_1 || ci->type == id_FDPE_1;
+        const bool param_inverted = int_or_default(ci->params, param, 0) == 1;
+        // The _1 type already means inverted; pack_ffs replaces any parameter
+        // on it with IS_C_INVERTED=1. Count that once, then the inverter.
+        const bool inverted_before = falling_variant || param_inverted;
+        const bool now_inverted = !inverted_before;
+        const bool from_fdre_1 = ci->type == id_FDRE_1;
+        if (from_fdre_1)
+            ci->type = id_FDRE;
+        const bool from_fdse_1 = ci->type == id_FDSE_1;
+        if (from_fdse_1)
+            ci->type = id_FDSE;
+        const bool from_fdce_1 = ci->type == id_FDCE_1;
+        if (from_fdce_1)
+            ci->type = id_FDCE;
+        const bool from_fdpe_1 = ci->type == id_FDPE_1;
+        if (from_fdpe_1)
+            ci->type = id_FDPE;
+        ci->disconnectPort(port);
+        ci->connectPort(port, src);
+        ci->params[param] = Property(now_inverted ? 1 : 0);
+        ++folded_clocks;
+        const bool first_fold_of_this_inverter = seen_invs.insert(inv->name).second;
+        if (first_fold_of_this_inverter)
+            folded_invs.push_back(inv);
+        const bool inverter_has_no_loads_left = net->users.empty();
+        if (inverter_has_no_loads_left)
+            dead_invs.push_back(inv->name);
+    }
+    const bool any_folded_clock = folded_clocks > 0;
+    if (any_folded_clock)
+        log_info("    folded %d slice FF or SRL clock port(s)\n", folded_clocks);
     // The folded cells now use the source net. A clock constraint that named
     // only the inverted net would stay behind, and they would be timed at the
     // default period. Give it to the source net and exchange the high and low
@@ -1528,12 +1730,106 @@ void XilinxPacker::pack_inverters()
     }
 }
 
+// Logic nothing reads.  A mapped netlist can carry flip-flops, LUTs and carry chains whose outputs reach no
+// port and no primitive that is not plain logic (a register bank a parameter left unused, a duplicated
+// register that lost its loads): on legend64 959 cells, which Vivado's opt_design removes and nextpnr placed,
+// routed and timed.  -o sweep=on removes them (off by default); a KEEP or DONT_TOUCH attribute on a cell, or on
+// the net it drives, keeps the cell and what feeds it.
+static void sweep_unread_logic(Context *ctx)
+{
+    pool<IdString> plain_logic;
+    for (const char *t : {"LUT1", "LUT2", "LUT3", "LUT4", "LUT5", "LUT6", "LUT6_2", "INV", "FDRE", "FDSE", "FDCE",
+                          "FDPE", "FDRE_1", "FDSE_1", "FDCE_1", "FDPE_1", "MUXF7", "MUXF8", "CARRY4", "MUXCY", "XORCY",
+                          "RAM32X1S", "RAM32X1D", "RAM64X1S", "RAM64X1D", "RAM128X1S", "RAM128X1D", "RAM256X1S",
+                          "RAM256X1D", "RAM512X1S", "RAM512X1D", "RAM32M", "RAM64M"})
+        plain_logic.insert(ctx->id(t));
+    const IdString keep_attrs[] = {ctx->id("KEEP"), ctx->id("keep"), ctx->id("DONT_TOUCH"), ctx->id("dont_touch")};
+    pool<IdString> live;
+    std::vector<CellInfo *> work;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        bool kept = !plain_logic.count(ci->type);
+        for (IdString k : keep_attrs)
+            kept |= ci->attrs.count(k) > 0;
+        if (kept) {
+            live.insert(ci->name);
+            work.push_back(ci);
+        }
+    }
+    // a keep attribute on a net keeps its driver (and so what feeds it)
+    for (auto &net : ctx->nets) {
+        CellInfo *drv = net.second->driver.cell;
+        if (drv == nullptr || live.count(drv->name))
+            continue;
+        bool kept = false;
+        for (IdString k : keep_attrs)
+            kept |= net.second->attrs.count(k) > 0;
+        if (kept) {
+            live.insert(drv->name);
+            work.push_back(drv);
+        }
+    }
+    while (!work.empty()) {
+        CellInfo *ci = work.back();
+        work.pop_back();
+        for (auto &port : ci->ports) {
+            if (port.second.type == PORT_OUT || port.second.net == nullptr)
+                continue;
+            CellInfo *drv = port.second.net->driver.cell;
+            if (drv != nullptr && live.insert(drv->name).second)
+                work.push_back(drv);
+        }
+    }
+    std::vector<IdString> dead;
+    dict<IdString, int> by_type;
+    for (auto &cell : ctx->cells)
+        if (!live.count(cell.first)) {
+            dead.push_back(cell.first);
+            by_type[cell.second->type]++;
+        }
+    if (dead.empty())
+        return;
+    for (IdString name : dead) {
+        CellInfo *ci = ctx->cells.at(name).get();
+        for (auto &port : ci->ports)
+            if (port.second.net != nullptr)
+                ci->disconnectPort(port.first);
+    }
+    for (IdString name : dead)
+        ctx->cells.erase(name);
+    std::vector<IdString> dead_nets;
+    for (auto &net : ctx->nets)
+        if (net.second->driver.cell == nullptr && net.second->users.empty())
+            dead_nets.push_back(net.first);
+    // and every alias naming one (createNet makes a net its own alias; the frontend adds the netlist's other
+    // names), or a later lookup by alias or a new net of the same name would find a net that is gone
+    pool<IdString> gone(dead_nets.begin(), dead_nets.end());
+    std::vector<IdString> dead_aliases;
+    for (auto &alias : ctx->net_aliases)
+        if (gone.count(alias.second))
+            dead_aliases.push_back(alias.first);
+    for (IdString alias : dead_aliases)
+        ctx->net_aliases.erase(alias);
+    for (IdString name : dead_nets)
+        ctx->nets.erase(name);
+    std::string types;
+    for (auto &t : by_type)
+        types += stringf(" %d %s", t.second, t.first.c_str(ctx));
+    log_info("Removed %d cells nothing reads:%s\n", int(dead.size()), types.c_str());
+}
+
 void XilinxImpl::pack()
 {
     const ArchArgs &args = ctx->args;
     if (args.options.count("xdc")) {
         parse_xdc(args.options["xdc"].as<std::string>());
     }
+    // Opt-in (-o sweep=on): the pass names the cell types and attributes it looks for, and a new IdString
+    // before packing renumbers every one made after it
+    const std::string sweep = args.options.count("sweep") ? args.options.at("sweep").as<std::string>() : "off";
+    if (sweep != "off" && sweep != "0")
+        sweep_unread_logic(ctx);
+    resolve_user_bels();
     // The reference placement first for the cells that exist before packing
     // (prePlace pins the packer's own afterwards), so the packer's single-site
     // primitives leave a pinned cell's site alone.
@@ -1551,6 +1847,7 @@ void XilinxImpl::pack()
     packer.pack_cfg();
     packer.pack_clocking();
     packer.pack_gt();
+    packer.constrain_gt_bufhs();
     packer.generate_constraints();
     packer.pack_muxfs();
     packer.pack_carries();
@@ -1569,17 +1866,134 @@ void XilinxImpl::pack()
     packer.pack_lutffs();
 
     // Now that LUT-FF clusters exist, keep the sinks of every placed regional
-    // buffer (BUFIO/BUFR) inside the clock region that buffer drives.  The
+    // buffer (BUFIO/BUFR/BUFHCE) inside the clock region that buffer drives.  The
     // placer positions a cluster by its root, so the region must land on the
     // root -- walked inside constrain_regional_clock_sinks -- not on the
     // pre-cluster FF, which is why this runs after pack_lutffs() rather than
     // in constrain_bufios() alongside the bel binding.
+    //
+    // A BUFHCE drives the one clock region it sits in, so a LOC on it is a
+    // floorplan for everything it clocks: a design that gives each block its
+    // own BUFHCE gets each block placed in its own region, which nextpnr's
+    // XDC reader (no pblocks) has no other way to say.  An unplaced BUFHCE
+    // (no LOC, placed later) constrains nothing.
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
-        const bool is_regional_buffer = ci->type == id_BUFIO_BUFIO || ci->type == id_BUFR_BUFR;
+        const bool is_regional_buffer =
+                ci->type == id_BUFIO_BUFIO || ci->type == id_BUFR_BUFR || ci->type == id_BUFHCE_BUFHCE;
         const bool buffer_is_placed = ci->bel != BelId();
         if (is_regional_buffer && buffer_is_placed)
             packer.constrain_regional_clock_sinks(ci);
+    }
+
+    // -o macro-region=<prefix>:<buffer>[:<rows>][,...]
+    // A regional buffer's clock region holds only what that clock reaches --
+    // the flip-flops, BRAMs and DSPs -- and leaves a block's LUTs and carries
+    // free to wander, which stretches the very paths the region was meant to
+    // keep short.  This confines every cell whose name begins with <prefix>
+    // (a block spliced in under one prefix, as synthgui's lane_macro.py does)
+    // to the region of the placed buffer <buffer>.  With <rows>, the cells the
+    // clock does not reach (LUTs, carries) may lie up to that many tile rows
+    // above or below it -- the clock sinks stay inside: packing a dense block
+    // into exactly one region can be more than the greedy legaliser settles.
+    if (args.options.count("macro-region")) {
+        std::string spec = args.options["macro-region"].as<std::string>();
+        size_t pos = 0;
+        while (pos <= spec.size()) {
+            size_t end = spec.find(',', pos);
+            if (end == std::string::npos)
+                end = spec.size();
+            std::string item = spec.substr(pos, end - pos);
+            pos = end + 1;
+            if (item.empty())
+                continue;
+            int margin = 0;
+            size_t colon = item.rfind(':');
+            if (colon != std::string::npos && colon + 1 < item.size() &&
+                item.find_first_not_of("0123456789", colon + 1) == std::string::npos) {
+                size_t c2 = item.rfind(':', colon - 1);
+                if (c2 != std::string::npos && colon > 0) {
+                    // more rows than the die has is the whole height: clipped below, and never an int overflow
+                    const std::string rows = item.substr(colon + 1);
+                    margin = rows.size() > 6 ? ctx->getGridDimY() : std::min(std::stoi(rows), ctx->getGridDimY());
+                    item = item.substr(0, colon);
+                    colon = c2;
+                }
+            }
+            if (colon == std::string::npos || colon == 0 || colon + 1 == item.size())
+                log_error("macro-region: '%s' is not <prefix>:<buffer cell>[:<rows>]\n", item.c_str());
+            std::string prefix = item.substr(0, colon);
+            IdString buf = ctx->id(item.substr(colon + 1));
+            IdString rname = ctx->id("clkregion_" + buf.str(ctx));
+            if (!ctx->cells.count(buf))
+                log_error("macro-region: no cell '%s'\n", buf.c_str(ctx));
+            if (!ctx->region.count(rname))
+                log_error("macro-region: '%s' has no clock region (is it a placed BUFHCE/BUFR/BUFIO with sinks?)\n",
+                          buf.c_str(ctx));
+            auto has_prefix = [&](const CellInfo *c) { return c->name.str(ctx).compare(0, prefix.size(), prefix) == 0; };
+            IdString target = rname;
+            if (margin > 0) {
+                int x0 = std::numeric_limits<int>::max(), y0 = x0, x1 = -1, y1 = -1;
+                for (BelId b : ctx->region.at(rname)->bels) {
+                    Loc l = ctx->getBelLocation(b);
+                    x0 = std::min(x0, l.x);
+                    x1 = std::max(x1, l.x);
+                    y0 = std::min(y0, l.y);
+                    y1 = std::max(y1, l.y);
+                }
+                // One region per buffer and margin, made once: a second entry for the same buffer must not
+                // replace a region that cells constrained by the first entry already point to.
+                target = ctx->id(stringf("macroregion_%s_%d", buf.c_str(ctx), margin));
+                // the margin stays on the die: getBelsByTile does not check
+                if (!ctx->region.count(target))
+                    ctx->createRectangularRegion(target, x0, std::max(0, y0 - margin), x1,
+                                                 std::min(ctx->getGridDimY() - 1, y1 + margin));
+            }
+            const Region *target_region = ctx->region.at(target).get();
+            int n = 0, matched = 0, outside = 0, conflicts = 0;
+            pool<IdString> placed_outside;
+            for (auto &cell : ctx->cells) {
+                CellInfo *ci = cell.second.get();
+                if (!has_prefix(ci))
+                    continue;
+                ++matched;
+                CellInfo *tgt = ci->cluster != IdString() ? ctx->getClusterRootCell(ci->cluster) : ci;
+                // a cluster rooted outside the block stays where its root goes
+                if (!has_prefix(tgt)) {
+                    ++outside;
+                    continue;
+                }
+                if (tgt->bel != BelId()) {
+                    // placed already (a LOC): it stays, but say so when that is outside the block's region
+                    if (!target_region->bels.count(tgt->bel) && placed_outside.insert(tgt->name).second)
+                        log_warning("macro-region: '%s' is placed at %s, outside region '%s'\n", tgt->name.c_str(ctx),
+                                    ctx->nameOfBel(tgt->bel), target.c_str(ctx));
+                    continue;
+                }
+                if (tgt->region != nullptr) {
+                    // its own clock region (a sink of the buffer) lies inside
+                    // the macro region; any other region is a contradiction,
+                    // not something to pass over quietly
+                    if (tgt->region->name != rname && tgt->region->name != target) {
+                        log_warning("macro-region: '%s' is already constrained to region '%s', not to '%s'\n",
+                                    tgt->name.c_str(ctx), tgt->region->name.c_str(ctx), target.c_str(ctx));
+                        ++conflicts;
+                    }
+                    continue;
+                }
+                ctx->constrainCellToRegion(tgt->name, target);
+                ++n;
+            }
+            if (matched == 0)
+                log_error("macro-region: no cell name begins with '%s'\n", prefix.c_str());
+            if (conflicts > 0)
+                log_error("macro-region: %d cell(s) under '%s' are constrained to another region; one block, one "
+                          "region\n",
+                          conflicts, prefix.c_str());
+            log_info("    macro-region: %d cell(s) under '%s' constrained to the clock region of '%s'%s%s\n", n,
+                     prefix.c_str(), buf.c_str(ctx), margin ? stringf(" +/- %d rows", margin).c_str() : "",
+                     outside ? stringf(" (%d in clusters rooted outside it)", outside).c_str() : "");
+        }
     }
 }
 NEXTPNR_NAMESPACE_END
